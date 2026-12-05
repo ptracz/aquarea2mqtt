@@ -102,18 +102,31 @@ func (am *aquareaMQTT) handleSubscription(mclient mqtt.Client, msg mqtt.Message)
 		setting := topicPieces[3]
 
 		log.Printf("Received: Device ID %s setting: %s", deviceID, setting)
-		am.commandChannel <- aquareaCommand{deviceID, setting, string(msg.Payload())}
+		// Non-blocking: this runs on paho's router goroutine. If the Aquarea
+		// side is temporarily not draining, a full queue must drop the command
+		// (logged) rather than wedge the router for all subsequent messages.
+		select {
+		case am.commandChannel <- aquareaCommand{deviceID, setting, string(msg.Payload())}:
+		default:
+			log.Printf("Dropping set command for device %s setting %s (command queue full)", deviceID, setting)
+		}
 	}
 }
 
 func (am *aquareaMQTT) publish(data map[string]string) {
 	for key, value := range data {
 		token := am.mqttClient.Publish(key, byte(0), true, value)
-		// With CleanSession, messages published before CONNACK are dropped from
-		// the store on connect and their token never completes - waiting on it
-		// would hang the handler forever. The next poll re-sends the data.
+		// Bounded wait only, never an unbounded token.Wait(): paho v1.4.3 can
+		// silently drop a QoS 0 publish without ever completing its token when
+		// the connection drops mid-publish, and waiting on such a token would
+		// block this goroutine forever, wedging the whole bridge (no MQTT
+		// events until restart). The IsConnectionOpen() guard additionally
+		// skips tokens from publishes made before CONNACK, which with
+		// CleanSession are dropped from the store and never complete either.
+		// Every topic is re-published as retained on each poll, so a missed
+		// publish heals on the next tick.
 		if am.mqttClient.IsConnectionOpen() {
-			if token.Wait() && token.Error() != nil {
+			if token.WaitTimeout(5*time.Second) && token.Error() != nil {
 				log.Printf("Fail to publish to %s: %v", key, token.Error())
 			}
 		}
