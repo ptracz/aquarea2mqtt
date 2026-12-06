@@ -67,7 +67,9 @@ func main() {
 
 	dataChannel := make(chan map[string]string, 10)
 	commandChannel := make(chan aquareaCommand, 10)
-	statusChannel := make(chan bool) // offline-online
+	// buffered: a transient stall on the MQTT side must not be able to wedge
+	// the aquarea handler on a status send (single consumer keeps FIFO order)
+	statusChannel := make(chan bool, 10) // offline-online
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
