@@ -119,7 +119,7 @@ func (aq *aquarea) aquareaInstallerHome() error {
 	}
 
 	if len(aq.usersMap) > 0 {
-		aq.statusChannel <- true
+		aq.setStatus(true)
 	}
 	return nil
 }

@@ -55,6 +55,7 @@ type aquarea struct {
 	logItems           []aquareaLogItem                       // table with names of log items (statistics view)
 	warned             map[string]bool                        // warnings already logged, to avoid repeating them on every poll
 	aquareaSettings    aquareaFunctionSettingGetJSON          // needs be cached, contains info relevant for changing settings
+	online             bool                                   // last announced availability, starts false to pair with the MQTT side's initial offline; only the aquarea handler goroutine touches it, so no locking is needed
 }
 
 func aquareaHandler(ctx context.Context, wg *sync.WaitGroup, config configType, dataChannel chan map[string]string, commandChannel chan aquareaCommand, statusChannel chan bool) {
@@ -225,12 +226,14 @@ func (aq *aquarea) feedDataFromAquarea() {
 	for _, user := range aq.usersMap {
 		// Select this device in the session first
 		if err := aq.selectDevice(user); err != nil {
-			// most likely the session expired - mark offline and re-login
-			aq.statusChannel <- false
+			// a transport failure here means the cloud is unreachable (network,
+			// DNS or a server hang) - not that the session expired, so don't
+			// waste a login attempt: report offline and retry on the next poll.
+			// If the session expired in the meantime, the data endpoints of the
+			// next poll surface it and sessionLost() triggers the re-login
+			aq.setStatus(false)
 			log.Println(err)
-			log.Println("Will attempt to log in again")
-			// try to log in again
-			aq.aquareaSetup()
+			log.Println("Aquarea Service Cloud unreachable - will retry on next poll")
 			return
 		}
 
@@ -241,7 +244,7 @@ func (aq *aquarea) feedDataFromAquarea() {
 				return
 			}
 		} else {
-			aq.dataChannel <- settings
+			aq.deliverData(settings)
 		}
 
 		// Send device status
@@ -251,7 +254,7 @@ func (aq *aquarea) feedDataFromAquarea() {
 				return
 			}
 		} else {
-			aq.dataChannel <- deviceStatus
+			aq.deliverData(deviceStatus)
 		}
 
 		// Send device logs
@@ -261,9 +264,36 @@ func (aq *aquarea) feedDataFromAquarea() {
 				return
 			}
 		} else {
-			aq.dataChannel <- logData
+			aq.deliverData(logData)
 		}
 	}
+}
+
+// setStatus announces availability to the MQTT side, but only acts when the
+// state actually changed: a long outage must not re-announce "offline" on
+// every poll, and the transition log is what tells an operator that the
+// bridge recovered. Only the aquarea handler goroutine calls this, so the
+// plain bool field needs no locking
+func (aq *aquarea) setStatus(online bool) {
+	if aq.online == online {
+		return
+	}
+	aq.online = online
+	if online {
+		log.Println("Aquarea Service Cloud connection restored - reporting online")
+	} else {
+		log.Println("Aquarea Service Cloud connection lost - reporting offline")
+	}
+	// log before sending, so the transition is visible even while the channel is full
+	aq.statusChannel <- online
+}
+
+// deliverData hands a payload to the MQTT side and marks the cloud connection
+// online: data that arrived proves the cloud is reachable and the session is
+// valid, so availability is restored even when no re-login was needed
+func (aq *aquarea) deliverData(data map[string]string) {
+	aq.dataChannel <- data
+	aq.setStatus(true)
 }
 
 // sessionLost reports a fetch error and, when it means the cloud session is no
@@ -276,7 +306,7 @@ func (aq *aquarea) sessionLost(what string, err error) bool {
 		return false
 	}
 	log.Printf("Session expired while %s - will attempt to log in again", what)
-	aq.statusChannel <- false
+	aq.setStatus(false)
 	aq.aquareaSetup()
 	return true
 }
