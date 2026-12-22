@@ -83,9 +83,12 @@ func aquareaHandler(ctx context.Context, wg *sync.WaitGroup, config configType, 
 	}
 	cookieJar, _ := cookiejar.New(nil)
 	aquareaInstance.httpClient = http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-		Jar:       cookieJar,
-		Timeout:   timeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext:     dnsFallbackDialContext(timeout),
+		},
+		Jar:     cookieJar,
+		Timeout: timeout,
 	}
 
 	log.Println("Attempting to log in to Aquarea Service Cloud")
@@ -97,6 +100,7 @@ func aquareaHandler(ctx context.Context, wg *sync.WaitGroup, config configType, 
 	log.Println("Logged in to Aquarea Service Cloud")
 
 	ticker := time.NewTicker(poolInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
